@@ -38,7 +38,8 @@ jobs:
       - name: Checkout (with submodules)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          # The tag namespace, so a branch with the same name is never built.
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           fetch-depth: 0
           submodules: recursive
 
@@ -101,26 +102,45 @@ jobs:
           echo "sha256=$SHA" >>"$GITHUB_OUTPUT"
 
       - name: Create GitHub Release
+        id: publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.ver.outputs.version }}
+          TARBALL: ${{ steps.pack.outputs.tarball }}
+          SHA256: ${{ steps.pack.outputs.sha256 }}
         run: |
           set -euo pipefail
-          gh release create "$RELEASE_TAG" \
-            --title "protoc-gen-typescript_gapic ${VERSION}" \
-            --notes "GAPIC code generator plugin for TypeScript/Node, redistributed from googleapis/gapic-generator-typescript (vendored in google-cloud-node) at upstream version ${VERSION}.
+          # A re-run for a tag whose release already exists (the Homebrew step
+          # failed, say) keeps that release. The formula must then point at the
+          # asset already published, so its checksum is taken from that asset.
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            if gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' | grep -qxF "$TARBALL"; then
+              dl="$RUNNER_TEMP/published"
+              mkdir -p "$dl"
+              gh release download "$RELEASE_TAG" --pattern "$TARBALL" --dir "$dl" --clobber
+              SHA256=$(shasum -a 256 "$dl/$TARBALL" | awk '{print $1}')
+              echo "Release $RELEASE_TAG already has $TARBALL; using its checksum."
+            else
+              gh release upload "$RELEASE_TAG" "$TARBALL"
+            fi
+          else
+            gh release create "$RELEASE_TAG" \
+              --title "protoc-gen-typescript_gapic ${VERSION}" \
+              --notes "GAPIC code generator plugin for TypeScript/Node, redistributed from googleapis/gapic-generator-typescript (vendored in google-cloud-node) at upstream version ${VERSION}.
 
           ### Install (Homebrew)
           \`\`\`bash
           brew install the-protobuf-project/tap/protoc-gen-typescript-gapic
           \`\`\`" \
-            "${{ steps.pack.outputs.tarball }}"
+              "$TARBALL"
+          fi
+          echo "sha256=$SHA256" >>"$GITHUB_OUTPUT"
 
       - name: Publish Homebrew formula to tap
         env:
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
           VERSION: ${{ steps.ver.outputs.version }}
-          SHA256: ${{ steps.pack.outputs.sha256 }}
+          SHA256: ${{ steps.publish.outputs.sha256 }}
           TARBALL: ${{ steps.pack.outputs.tarball }}
         run: |
           set -euo pipefail
