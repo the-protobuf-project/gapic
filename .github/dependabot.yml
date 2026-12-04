@@ -1,6 +1,16 @@
 version: 2
+# Dependabot PRs are not auto-merged; walle routes them to Infra & Devops and a person merges after CI is green.
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
+    labels:
+      - "dependencies"
+    groups:
+      github-actions-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
