@@ -3,46 +3,81 @@ name: Release Node/TS plugin
 on:
   push:
     tags: ['ts-v*']
+  # Re-runs the release for a ts-v* tag that already exists, for example one
+  # whose tag-push run failed. The tag's commit is built; the steps come from
+  # the branch the run is started on.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag, e.g. ts-v5.7.3'
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 env:
   GEN_DIR: gapic-node/core/generator/gapic-generator-typescript
+  # The generator's path inside the gapic-node pnpm workspace. The staged
+  # tarball keeps it, so the package's relative links into the workspace
+  # store (node_modules/.pnpm) still resolve once unpacked.
+  GEN_REL: core/generator/gapic-generator-typescript
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   release:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
+      - name: Check the tag
+        run: |
+          case "$RELEASE_TAG" in
+            ts-v*) ;;
+            *) echo "::error::Expected a ts-v* tag, got '$RELEASE_TAG'"; exit 1 ;;
+          esac
+
       - name: Checkout (with submodules)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # The tag namespace, so a branch with the same name is never built.
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           fetch-depth: 0
           submodules: recursive
 
       - name: Resolve version from tag
         id: ver
-        run: echo "version=${GITHUB_REF_NAME#ts-v}" >>"$GITHUB_OUTPUT"
+        run: echo "version=${RELEASE_TAG#ts-v}" >>"$GITHUB_OUTPUT"
 
       - name: Set up Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '20'
+          # The generator declares engines.node >= 22.
+          node-version: '22'
 
+      # google-cloud-node is a pnpm workspace with one root pnpm-lock.yaml; the
+      # generator no longer ships its own package-lock.json, so npm ci cannot
+      # install it. pnpm is taken from the workspace's packageManager field.
       - name: Build generator
-        working-directory: ${{ env.GEN_DIR }}
+        working-directory: gapic-node
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
         run: |
-          npm ci
-          npm run compile
-          test -f build/typescript/src/protoc-plugin.js
+          set -euo pipefail
+          corepack enable
+          pnpm --version
+          pnpm install --frozen-lockfile --filter @google-cloud/gapic-generator
+          pnpm --filter @google-cloud/gapic-generator run compile
+          test -f "$GEN_REL/build/typescript/src/protoc-plugin.js"
           # Upstream lists nunjucks as a devDependency, but the templater imports
-          # it at runtime. Promote it so the prune below keeps it (and its deps).
-          npm pkg set "dependencies.nunjucks=$(npm pkg get devDependencies.nunjucks | tr -d '"')"
-          npm pkg delete devDependencies.nunjucks
-          # Drop dev deps so the bundled node_modules is runtime-only.
-          npm prune --omit=dev
-          # Fail the release if a runtime import went missing in the prune.
-          node --input-type=module -e "await import('./build/typescript/src/templater.js')"
+          # it at runtime. Promote it so the production install below keeps it.
+          (cd "$GEN_REL" &&
+            npm pkg set "dependencies.nunjucks=$(npm pkg get devDependencies.nunjucks | tr -d '"')" &&
+            npm pkg delete devDependencies.nunjucks)
+          # Reinstall runtime dependencies only. The lockfile is only updated for
+          # the nunjucks move; every version still comes from upstream's lock.
+          rm -rf node_modules "$GEN_REL/node_modules"
+          pnpm install --no-frozen-lockfile --prod --filter @google-cloud/gapic-generator
+          # Fail the release if a runtime import went missing.
+          (cd "$GEN_REL" && node --input-type=module -e "await import('./build/typescript/src/templater.js')")
 
       - name: Stage self-contained tarball
         id: pack
@@ -52,12 +87,14 @@ jobs:
           set -euo pipefail
           NAME="protoc-gen-typescript_gapic"
           STAGE="$RUNNER_TEMP/${NAME}-${VERSION}"
-          mkdir -p "$STAGE"
+          mkdir -p "$STAGE/node_modules" "$STAGE/$GEN_REL"
+          # pnpm's store, which the generator's node_modules links into.
+          cp -R gapic-node/node_modules/.pnpm "$STAGE/node_modules/.pnpm"
           # build/ already contains compiled JS + copied templates/ and protos/.
-          cp -R "${GEN_DIR}/build" "$STAGE/build"
-          cp -R "${GEN_DIR}/node_modules" "$STAGE/node_modules"
-          cp "${GEN_DIR}/package.json" "$STAGE/package.json"
+          cp -R "${GEN_DIR}/build" "${GEN_DIR}/node_modules" "${GEN_DIR}/package.json" "$STAGE/$GEN_REL/"
           cp "${GEN_DIR}/LICENSE" "$STAGE/LICENSE" 2>/dev/null || true
+          # Check the staged copy on its own, away from the checkout.
+          (cd "$STAGE/$GEN_REL" && node --input-type=module -e "await import('./build/typescript/src/templater.js')")
           TARBALL="${NAME}_${VERSION}.tar.gz"
           tar -C "$RUNNER_TEMP" -czf "$TARBALL" "${NAME}-${VERSION}"
           SHA=$(shasum -a 256 "$TARBALL" | awk '{print $1}')
@@ -65,30 +102,49 @@ jobs:
           echo "sha256=$SHA" >>"$GITHUB_OUTPUT"
 
       - name: Create GitHub Release
+        id: publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.ver.outputs.version }}
+          TARBALL: ${{ steps.pack.outputs.tarball }}
+          SHA256: ${{ steps.pack.outputs.sha256 }}
         run: |
           set -euo pipefail
-          gh release create "$GITHUB_REF_NAME" \
-            --title "protoc-gen-typescript_gapic ${VERSION}" \
-            --notes "GAPIC code generator plugin for TypeScript/Node, redistributed from googleapis/gapic-generator-typescript (vendored in google-cloud-node) at upstream version ${VERSION}.
+          # A re-run for a tag whose release already exists (the Homebrew step
+          # failed, say) keeps that release. The formula must then point at the
+          # asset already published, so its checksum is taken from that asset.
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            if gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' | grep -qxF "$TARBALL"; then
+              dl="$RUNNER_TEMP/published"
+              mkdir -p "$dl"
+              gh release download "$RELEASE_TAG" --pattern "$TARBALL" --dir "$dl" --clobber
+              SHA256=$(shasum -a 256 "$dl/$TARBALL" | awk '{print $1}')
+              echo "Release $RELEASE_TAG already has $TARBALL; using its checksum."
+            else
+              gh release upload "$RELEASE_TAG" "$TARBALL"
+            fi
+          else
+            gh release create "$RELEASE_TAG" \
+              --title "protoc-gen-typescript_gapic ${VERSION}" \
+              --notes "GAPIC code generator plugin for TypeScript/Node, redistributed from googleapis/gapic-generator-typescript (vendored in google-cloud-node) at upstream version ${VERSION}.
 
           ### Install (Homebrew)
           \`\`\`bash
           brew install the-protobuf-project/tap/protoc-gen-typescript-gapic
           \`\`\`" \
-            "${{ steps.pack.outputs.tarball }}"
+              "$TARBALL"
+          fi
+          echo "sha256=$SHA256" >>"$GITHUB_OUTPUT"
 
       - name: Publish Homebrew formula to tap
         env:
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
           VERSION: ${{ steps.ver.outputs.version }}
-          SHA256: ${{ steps.pack.outputs.sha256 }}
+          SHA256: ${{ steps.publish.outputs.sha256 }}
           TARBALL: ${{ steps.pack.outputs.tarball }}
         run: |
           set -euo pipefail
-          URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/${TARBALL}"
+          URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/${TARBALL}"
           git clone --depth 1 "https://x-access-token:${TAP_TOKEN}@github.com/the-protobuf-project/homebrew-tap.git" tap
           mkdir -p tap/Formula
           cat > tap/Formula/protoc-gen-typescript-gapic.rb <<EOF
@@ -106,7 +162,7 @@ jobs:
               libexec.install Dir["*"]
               (bin/"protoc-gen-typescript_gapic").write <<~SH
                 #!/bin/bash
-                exec "#{Formula["node"].opt_bin}/node" "#{libexec}/build/typescript/src/protoc-plugin.js" "\$@"
+                exec "#{Formula["node"].opt_bin}/node" "#{libexec}/${GEN_REL}/build/typescript/src/protoc-plugin.js" "\$@"
               SH
             end
 
@@ -114,7 +170,7 @@ jobs:
               assert_predicate bin/"protoc-gen-typescript_gapic", :executable?
               # Loading the templater fails if a runtime dependency is missing.
               system Formula["node"].opt_bin/"node", "--input-type=module", "-e",
-                     "await import('#{libexec}/build/typescript/src/templater.js')"
+                     "await import('#{libexec}/${GEN_REL}/build/typescript/src/templater.js')"
             end
           end
           EOF
