@@ -102,56 +102,19 @@ node path\to\build\typescript\src\protoc-plugin.js
 
 ### Pipeline
 
-```mermaid
-flowchart TD
-    subgraph UP["Google upstreams (git submodules, untouched)"]
-        GO["gapic-generator-go"]
-        ND["google-cloud-node<br/>· gapic-generator-typescript"]
-        PY["google-cloud-python<br/>· gapic-generator (python)"]
-        RS["librarian<br/>· rust generator"]
-    end
-    UP --> SYNC{{"sync.yml<br/>once a week · manual"}}
-    SYNC -->|"git submodule update --remote"| BUMP["bump submodule pointers"]
-    BUMP -->|"detect-versions.sh"| DIFF{"version changed?"}
-    DIFF -->|no| NOOP(["no-op"])
-    DIFF -->|yes| TAG["commit bump + push<br/>go-v* · ts-v* · py-v* · rs-v*"]
-    TAG --> RG["release-go.yml"]
-    TAG --> RN["release-node.yml"]
-    TAG --> RP["release-python.yml"]
-    TAG --> RR["release-rust.yml"]
-    RG --> GHR[("GitHub Releases")]
-    RN --> GHR
-    RP --> GHR
-    RR --> GHR
-    RG --> TAP[("Homebrew tap")]
-    RN --> TAP
-    RP --> TAP
-    RR --> TAP
-    RG -. "optional" .-> SCOOP[("Scoop bucket")]
-```
+<p align="center"><img src="docs/assets/sync.svg" alt="The four Google upstream submodules are untouched; sync.yml runs once a week or by hand, updates them with git submodule update --remote and bumps the submodule pointers." width="900"></p>
+
+<p align="center"><img src="docs/assets/detect.svg" alt="After the bump, detect-versions.sh checks whether a version changed; if not nothing happens, if so the bump is committed and pushed with the go-v*, ts-v*, py-v* and rs-v* tags." width="900"></p>
+
+<p align="center"><img src="docs/assets/release.svg" alt="The pushed tags start release-go, release-node, release-python and release-rust, which all publish to GitHub Releases and the Homebrew tap; the Go one optionally also to a Scoop bucket." width="900"></p>
+
+`sync.yml` bumps the upstream submodules, `detect-versions.sh` decides whether a version changed, and each pushed tag starts its release workflow.
 
 ### Release sequence
 
-```mermaid
-sequenceDiagram
-    autonumber
-    participant Cron as Scheduler / you
-    participant Sync as sync.yml
-    participant Up as Upstream submodules
-    participant Rel as release-*.yml
-    participant Dist as Releases + Homebrew
-    Cron->>Sync: trigger (once a week / manual)
-    Sync->>Up: git submodule update --remote
-    Sync->>Sync: detect-versions.sh vs .released-versions.json
-    alt a generator's version changed
-        Sync->>Sync: commit bump, push go-v* / ts-v* / py-v* / rs-v* (RELEASE_PAT)
-        Sync-->>Rel: tag push triggers matching workflow
-        Rel->>Rel: build plugin for all platforms
-        Rel->>Dist: upload binaries + publish formula/cask
-    else nothing changed
-        Sync-->>Cron: no-op
-    end
-```
+<p align="center"><img src="docs/assets/sequence.svg" alt="A weekly or manual trigger runs sync.yml, which updates the upstream submodules and compares versions; when one changed it commits and tags, the tag starts the release workflow, which uploads binaries and publishes to Releases and Homebrew; otherwise it is a no-op." width="900"></p>
+
+Once a week, or by hand, `sync.yml` updates the upstream submodules; a changed generator version is committed and tagged, and the tag starts the matching release workflow.
 
 ## Why this repo exists
 
